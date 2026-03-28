@@ -1,0 +1,166 @@
+public static class GeoHelper
+{
+    public static double GetDistanceMeters(double lat1, double lon1, double lat2, double lon2)
+    {
+        var R = 6371000;
+
+        var dLat = ToRadians(lat2 - lat1);
+        var dLon = ToRadians(lon2 - lon1);
+
+        var a = Math.Sin(dLat / 2) * Math.Sin(dLat / 2) +
+                Math.Cos(ToRadians(lat1)) * Math.Cos(ToRadians(lat2)) *
+                Math.Sin(dLon / 2) * Math.Sin(dLon / 2);
+
+        var c = 2 * Math.Atan2(Math.Sqrt(a), Math.Sqrt(1 - a));
+
+        return R * c;
+    }
+
+    private static double ToRadians(double angle) => angle * Math.PI / 180;
+}
+
+
+
+public interface IReverseGeocodeRepository
+{
+    Task SaveAsync(ReverseGeocodeEntity entity);
+    Task<ReverseGeocodeEntity> GetNearbyAsync(double lat, double lon);
+}
+
+
+using Azure.Data.Tables;
+
+public class ReverseGeocodeRepository : IReverseGeocodeRepository
+{
+    private readonly TableClient _table;
+
+    public ReverseGeocodeRepository(IConfiguration config)
+    {
+        var serviceClient = new TableServiceClient(
+            config["AppSettings:AzStorage:ConnectionString"]);
+
+        _table = serviceClient.GetTableClient("ReverseGeocode");
+        _table.CreateIfNotExists();
+    }
+
+    // ✅ STEP 4A — SAVE (with bucket)
+    public async Task SaveAsync(ReverseGeocodeEntity entity)
+    {
+        entity.PartitionKey = GetBucket(entity.Latitude, entity.Longitude);
+
+        if (string.IsNullOrEmpty(entity.RowKey))
+            entity.RowKey = Guid.NewGuid().ToString();
+
+        entity.DateTime = DateTime.UtcNow;
+
+        await _table.UpsertEntityAsync(entity);
+    }
+
+    // ✅ STEP 4B — MAIN METHOD (Nearby search)
+    public async Task<ReverseGeocodeEntity> GetNearbyAsync(double lat, double lon)
+    {
+        double radiusMeters = 30;
+
+        double latDelta = radiusMeters / 111320.0;
+        double lonDelta = radiusMeters / (111320.0 * Math.Cos(lat * Math.PI / 180));
+
+        double minLat = lat - latDelta;
+        double maxLat = lat + latDelta;
+        double minLon = lon - lonDelta;
+        double maxLon = lon + lonDelta;
+
+        var buckets = GetNearbyBuckets(lat, lon);
+
+        ReverseGeocodeEntity closest = null;
+        double minDistance = double.MaxValue;
+
+        foreach (var bucket in buckets)
+        {
+            var query = _table.QueryAsync<ReverseGeocodeEntity>(x =>
+                x.PartitionKey == bucket &&
+                x.Latitude >= minLat && x.Latitude <= maxLat &&
+                x.Longitude >= minLon && x.Longitude <= maxLon
+            );
+
+            await foreach (var entity in query)
+            {
+                var distance = GeoHelper.GetDistanceMeters(
+                    lat, lon,
+                    entity.Latitude, entity.Longitude);
+
+                if (distance <= radiusMeters && distance < minDistance)
+                {
+                    minDistance = distance;
+                    closest = entity;
+                }
+            }
+        }
+
+        return closest;
+    }
+
+    // ✅ STEP 4C — Bucket generator
+    private string GetBucket(double lat, double lon)
+    {
+        return $"{Math.Floor(lat * 1000)}_{Math.Floor(lon * 1000)}";
+    }
+
+    // ✅ STEP 4D — Neighbor buckets
+    private List<string> GetNearbyBuckets(double lat, double lon)
+    {
+        var buckets = new List<string>();
+
+        int baseLat = (int)Math.Floor(lat * 1000);
+        int baseLon = (int)Math.Floor(lon * 1000);
+
+        for (int dLat = -1; dLat <= 1; dLat++)
+        {
+            for (int dLon = -1; dLon <= 1; dLon++)
+            {
+                buckets.Add($"{baseLat + dLat}_{baseLon + dLon}");
+            }
+        }
+
+        return buckets;
+    }
+}
+
+
+[ApiController]
+[Route("api/[controller]")]
+public class ReverseGeocodeController : ControllerBase
+{
+    private readonly IReverseGeocodeRepository _repo;
+
+    public ReverseGeocodeController(IReverseGeocodeRepository repo)
+    {
+        _repo = repo;
+    }
+
+    [HttpPost("save")]
+    public async Task<IActionResult> Save([FromBody] ReverseGeocodeEntity model)
+    {
+        await _repo.SaveAsync(model);
+        return Ok();
+    }
+
+    [HttpGet("nearby")]
+    public async Task<IActionResult> GetNearby(double lat, double lon)
+    {
+        var result = await _repo.GetNearbyAsync(lat, lon);
+
+        if (result == null)
+            return NotFound();
+
+        return Ok(result);
+    }
+}
+
+POST /api/reversegeocode/save
+{
+  "latitude": 37.7749,
+  "longitude": -122.4194,
+  "address": "San Francisco"
+}  
+
+GET /api/reversegeocode/nearby?lat=37.7749&lon=-122.4194
